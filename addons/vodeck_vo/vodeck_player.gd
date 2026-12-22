@@ -1,6 +1,6 @@
 class_name VODeckPlayer
 extends Node
-## O(1) line_id voice-over player and 60 Hz smoothstep AudioServer bus ducker for Godot 4.
+## Voice-over player with automatic Music/Ambience bus ducking and lip-sync signals for Godot 4.
 
 signal line_started(line_id: String)
 signal line_finished(line_id: String)
@@ -17,7 +17,7 @@ signal interrupt_cue_reached(line_id: String)
 @export var music_bus_name: StringName = &"Music"
 @export var ambience_bus_name: StringName = &"Ambience"
 
-@export_group("60 Hz SmoothStep Ducking")
+@export_group("Bus Ducking")
 @export_range(0.05, 1.0, 0.01) var music_duck_gain: float = 0.68
 @export_range(0.05, 1.0, 0.01) var ambience_duck_gain: float = 0.84
 @export_range(0.01, 2.0, 0.01) var fade_in_seconds: float = 0.14
@@ -32,9 +32,12 @@ var _subtitle_texts: Dictionary = {} # normalized line_id -> String
 var _interrupt_cues_s: Dictionary = {} # normalized line_id -> float
 var _bark_pools: Dictionary = {} # normalized bark_group -> Array[String]
 var _bark_bags: Dictionary = {} # normalized bark_group -> Array[String]
+var _last_bark_by_group: Dictionary = {} # normalized bark_group -> String
 var _active_language: String = ""
+var _last_mouth_open: float = -1.0
 var _last_viseme: String = "X"
 var _last_word_index: int = -1
+var _interrupt_emitted: bool = false
 var _manifest_fps: int = 30
 var _player: AudioStreamPlayer
 var _current_line_id: String = ""
@@ -71,9 +74,7 @@ func _ensure_player() -> void:
 	add_child(_player)
 
 
-## Loads vodeck_manifest[_lang].json when present (with 30 Hz mouth-flap, visemes & word timings),
-## otherwise scans vo_root_dir recursively and strips .import/.remap suffixes for PCK compatibility.
-func rebuild_index() -> void:
+func _clear_index_data() -> void:
 	_index.clear()
 	_mouth_curves.clear()
 	_viseme_cues.clear()
@@ -82,6 +83,13 @@ func rebuild_index() -> void:
 	_interrupt_cues_s.clear()
 	_bark_pools.clear()
 	_bark_bags.clear()
+	_last_bark_by_group.clear()
+
+
+## Loads vodeck_manifest[_lang].json when present (with mouth-flap curves, visemes, word timings, and subtitles),
+## otherwise scans vo_root_dir recursively and strips .import/.remap suffixes for exported PCK builds.
+func rebuild_index() -> void:
+	_clear_index_data()
 	if vo_root_dir.is_empty():
 		return
 	if not _active_language.is_empty():
@@ -92,12 +100,23 @@ func rebuild_index() -> void:
 	_scan_dir_recursive(vo_root_dir)
 
 
-## Switches active localization language (e.g. "ja", "fr", "de") at runtime and reloads manifest.
+## Switches active localization language (e.g. "ja", "fr", "de") at runtime.
+## Returns false if the requested language manifest does not exist (pass "" to reset to default).
 func set_language(lang_code: String) -> bool:
 	stop_line()
-	_active_language = lang_code.strip_edges().to_lower()
-	rebuild_index()
-	return not _index.is_empty()
+	var normalized := lang_code.strip_edges().to_lower()
+	if normalized.is_empty():
+		_active_language = ""
+		rebuild_index()
+		return not _index.is_empty()
+
+	var lang_manifest := vo_root_dir.path_join("vodeck_manifest_%s.json" % normalized)
+	if not FileAccess.file_exists(lang_manifest):
+		return false
+
+	_active_language = normalized
+	_clear_index_data()
+	return _try_load_manifest(lang_manifest)
 
 
 func _try_load_manifest(manifest_path: String) -> bool:
@@ -106,9 +125,12 @@ func _try_load_manifest(manifest_path: String) -> bool:
 	var f := FileAccess.open(manifest_path, FileAccess.READ)
 	if f == null:
 		return false
-	var parsed: Variant = JSON.parse_string(f.get_as_text())
-	if typeof(parsed) != TYPE_DICTIONARY:
+	var json := JSON.new()
+	var err := json.parse(f.get_as_text())
+	if err != OK or typeof(json.data) != TYPE_DICTIONARY:
+		push_warning("[VODeckPlayer] Failed to parse manifest '%s': %s" % [manifest_path, json.get_error_message()])
 		return false
+	var parsed: Dictionary = json.data
 	var entries: Variant = parsed.get("entries", [])
 	if typeof(entries) != TYPE_ARRAY or entries.is_empty():
 		return false
@@ -137,7 +159,7 @@ func _try_load_manifest(manifest_path: String) -> bool:
 			_subtitle_texts[lid] = txt
 		var icue: Variant = item.get("interrupt_cue_ms", null)
 		if icue != null and (typeof(icue) == TYPE_INT or typeof(icue) == TYPE_FLOAT):
-			_interrupt_cues_s[lid] = max(0.0, float(icue) / 1000.0)
+			_interrupt_cues_s[lid] = maxf(0.0, float(icue) / 1000.0)
 		var bgrp: String = str(item.get("bark_group", "")).strip_edges().to_lower()
 		if not bgrp.is_empty():
 			if not _bark_pools.has(bgrp):
@@ -154,10 +176,6 @@ func _scan_dir_recursive(dir_path: String) -> void:
 	dir.list_dir_begin()
 	var entry := dir.get_next()
 	while entry != "":
-		if entry == "." or entry == "..":
-			entry = dir.get_next()
-			continue
-
 		var full_path := dir_path.path_join(entry)
 		if dir.current_is_dir():
 			_scan_dir_recursive(full_path)
@@ -192,6 +210,10 @@ func has_line(line_id: String) -> bool:
 	return _index.has(line_id.strip_edges().to_lower())
 
 
+func get_subtitle_text(line_id: String) -> String:
+	return str(_subtitle_texts.get(line_id.strip_edges().to_lower(), ""))
+
+
 func is_playing() -> bool:
 	return _is_playing_line and _player != null and _player.playing
 
@@ -212,8 +234,14 @@ func play_bark_pool(bark_group: String) -> bool:
 	if bag.is_empty():
 		bag = pool.duplicate()
 		bag.shuffle()
+		var last_played: String = str(_last_bark_by_group.get(key, ""))
+		if bag.size() > 1 and str(bag[bag.size() - 1]) == last_played:
+			var tmp: Variant = bag[0]
+			bag[0] = bag[bag.size() - 1]
+			bag[bag.size() - 1] = tmp
 	var chosen: String = str(bag.pop_back())
 	_bark_bags[key] = bag
+	_last_bark_by_group[key] = chosen
 	return play_line(chosen)
 
 
@@ -233,15 +261,18 @@ func play_line(line_id: String) -> bool:
 	if _player.playing:
 		_player.stop()
 	if _is_playing_line:
-		mouth_open_changed.emit(0.0)
-		if _last_viseme != "X":
-			_last_viseme = "X"
-			viseme_changed.emit("X")
+		var interrupted_id := _current_line_id
+		_is_playing_line = false
+		_current_line_id = ""
+		_reset_lip_sync_state()
+		line_finished.emit(interrupted_id)
 
 	_current_line_id = line_id.strip_edges()
 	_is_playing_line = true
+	_last_mouth_open = -1.0
 	_last_viseme = "X"
 	_last_word_index = -1
+	_interrupt_emitted = false
 	_player.stream = stream
 	_player.play()
 
@@ -260,22 +291,31 @@ func _on_audio_finished() -> void:
 	_complete_playback()
 
 
+func _reset_lip_sync_state() -> void:
+	_last_word_index = -1
+	_interrupt_emitted = false
+	if _last_mouth_open != 0.0:
+		_last_mouth_open = 0.0
+		mouth_open_changed.emit(0.0)
+	if _last_viseme != "X":
+		_last_viseme = "X"
+		viseme_changed.emit("X")
+
+
 func _complete_playback() -> void:
 	if not _is_playing_line:
 		return
 	var finished_id := _current_line_id
 	_is_playing_line = false
 	_current_line_id = ""
-	_last_word_index = -1
-	mouth_open_changed.emit(0.0)
-	if _last_viseme != "X":
-		_last_viseme = "X"
-		viseme_changed.emit("X")
+	_reset_lip_sync_state()
 	_end_duck()
 	line_finished.emit(finished_id)
 
 
 func _begin_duck() -> void:
+	if not _target_ducked and _blend <= 0.0001:
+		_baselines_captured = false
 	_capture_baselines_once()
 	_target_ducked = true
 
@@ -308,14 +348,20 @@ func _capture_baselines_once() -> void:
 
 func _process(delta: float) -> void:
 	if _is_playing_line and _player != null and _player.playing:
-		var pos := _player.get_playback_position()
-		var key := _current_line_id.strip_edges().to_lower()
+		var active_id := _current_line_id
+		var key := active_id.strip_edges().to_lower()
+		var pos := maxf(0.0, _player.get_playback_position() + AudioServer.get_time_since_last_mix() - AudioServer.get_output_latency())
+
 		if _mouth_curves.has(key):
 			var curve: Array = _mouth_curves[key]
 			if not curve.is_empty():
 				var idx := clampi(int(pos * float(_manifest_fps)), 0, curve.size() - 1)
-				mouth_open_changed.emit(float(curve[idx]))
-		if _viseme_cues.has(key):
+				var amount := float(curve[idx])
+				if absf(amount - _last_mouth_open) > 0.001:
+					_last_mouth_open = amount
+					mouth_open_changed.emit(amount)
+
+		if _is_playing_line and _current_line_id == active_id and _viseme_cues.has(key):
 			var v_list: Array = _viseme_cues[key]
 			var shape := "X"
 			for cue in v_list:
@@ -325,7 +371,8 @@ func _process(delta: float) -> void:
 			if shape != _last_viseme:
 				_last_viseme = shape
 				viseme_changed.emit(shape)
-		if _word_cues.has(key):
+
+		if _is_playing_line and _current_line_id == active_id and _word_cues.has(key):
 			var w_list: Array = _word_cues[key]
 			for wi in range(w_list.size()):
 				var wc: Variant = w_list[wi]
@@ -334,6 +381,11 @@ func _process(delta: float) -> void:
 						_last_word_index = wi
 						word_spoken.emit(wi, str(wc.get("word", "")))
 					break
+
+		if _is_playing_line and _current_line_id == active_id and not _interrupt_emitted and _interrupt_cues_s.has(key):
+			if pos >= float(_interrupt_cues_s[key]):
+				_interrupt_emitted = true
+				interrupt_cue_reached.emit(active_id)
 
 	if not _target_ducked and _blend <= 0.0:
 		return

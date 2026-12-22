@@ -1,13 +1,17 @@
 class_name VODeckDialogueBridge
 extends Node
-## Drop-in zero-boilerplate bridge connecting VODeckPlayer to Nathan Hoad's Godot Dialogue Manager
-## (`DialogueManager.got_dialogue`) and/or Dialogic 2 (`Dialogic.signal_event`).
+## Connects VODeckPlayer to Godot Dialogue Manager and Dialogic 2 signals.
 
+# Preloaded to avoid class_name load-order errors before the editor's initial script scan.
 const _VODeckPlayer = preload("res://addons/vodeck_vo/vodeck_player.gd")
 
 @export var vodeck_player: _VODeckPlayer
 @export var auto_connect_dialogue_manager: bool = true
 @export var auto_connect_dialogic: bool = true
+@export var stop_on_unvoiced_line: bool = true
+
+var _dialogue_manager: Object = null
+var _dialogic: Object = null
 
 
 func _ready() -> void:
@@ -21,23 +25,37 @@ func _ready() -> void:
 
 	if auto_connect_dialogue_manager:
 		var dm: Object = get_node_or_null("/root/DialogueManager")
-		if dm == null and Engine.has_singleton("DialogueManager"):
-			dm = Engine.get_singleton("DialogueManager")
 		if dm != null:
-			if dm.has_signal("got_dialogue"):
+			_dialogue_manager = dm
+			if dm.has_signal("got_dialogue") and not dm.is_connected("got_dialogue", _on_dialogue_manager_line):
 				dm.connect("got_dialogue", _on_dialogue_manager_line)
-			if dm.has_signal("dialogue_ended"):
+			if dm.has_signal("dialogue_ended") and not dm.is_connected("dialogue_ended", _on_dialogue_ended):
 				dm.connect("dialogue_ended", _on_dialogue_ended)
 
 	if auto_connect_dialogic:
 		var dlg: Object = get_node_or_null("/root/Dialogic")
-		if dlg == null and Engine.has_singleton("Dialogic"):
-			dlg = Engine.get_singleton("Dialogic")
 		if dlg != null:
-			if dlg.has_signal("signal_event"):
+			_dialogic = dlg
+			if dlg.has_signal("signal_event") and not dlg.is_connected("signal_event", _on_dialogic_signal):
 				dlg.connect("signal_event", _on_dialogic_signal)
-			if dlg.has_signal("timeline_ended"):
+			if dlg.has_signal("timeline_ended") and not dlg.is_connected("timeline_ended", _on_dialogue_ended):
 				dlg.connect("timeline_ended", _on_dialogue_ended)
+
+
+func _exit_tree() -> void:
+	if is_instance_valid(_dialogue_manager):
+		if _dialogue_manager.is_connected("got_dialogue", _on_dialogue_manager_line):
+			_dialogue_manager.disconnect("got_dialogue", _on_dialogue_manager_line)
+		if _dialogue_manager.is_connected("dialogue_ended", _on_dialogue_ended):
+			_dialogue_manager.disconnect("dialogue_ended", _on_dialogue_ended)
+	_dialogue_manager = null
+
+	if is_instance_valid(_dialogic):
+		if _dialogic.is_connected("signal_event", _on_dialogic_signal):
+			_dialogic.disconnect("signal_event", _on_dialogic_signal)
+		if _dialogic.is_connected("timeline_ended", _on_dialogue_ended):
+			_dialogic.disconnect("timeline_ended", _on_dialogue_ended)
+	_dialogic = null
 
 
 func _on_dialogue_manager_line(line: Variant) -> void:
@@ -45,8 +63,9 @@ func _on_dialogue_manager_line(line: Variant) -> void:
 		return
 	var candidates: Array[String] = []
 	if typeof(line) == TYPE_OBJECT or typeof(line) == TYPE_DICTIONARY:
-		if "tags" in line and line.tags != null:
-			for tag in line.tags:
+		var raw_tags: Variant = line.get("tags")
+		if typeof(raw_tags) == TYPE_ARRAY or typeof(raw_tags) == TYPE_PACKED_STRING_ARRAY:
+			for tag in raw_tags:
 				var s := str(tag).strip_edges()
 				if s.to_lower().begins_with("id:") or s.to_lower().begins_with("id="):
 					var val := s.substr(3).strip_edges()
@@ -55,14 +74,17 @@ func _on_dialogue_manager_line(line: Variant) -> void:
 				elif not s.is_empty():
 					candidates.append(s)
 		for prop in ["static_id", "translation_key", "id"]:
-			if prop in line:
-				var pval := str(line.get(prop)).strip_edges()
+			var raw_val: Variant = line.get(prop)
+			if raw_val != null:
+				var pval := str(raw_val).strip_edges()
 				if not pval.is_empty():
 					candidates.append(pval)
 	for cand in candidates:
 		if vodeck_player.has_line(cand):
 			vodeck_player.play_line(cand)
 			return
+	if stop_on_unvoiced_line and vodeck_player.is_playing():
+		vodeck_player.stop_line()
 
 
 func _on_dialogue_ended(_resource: Variant = null) -> void:
